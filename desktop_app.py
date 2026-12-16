@@ -1,17 +1,327 @@
 """Ứng dụng Windows gửi lô Telco tới notebook Colab qua Google Drive."""
 
+import ctypes
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import sys
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
 from datetime import date, datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
+
+
+WM_DESTROY = 0x0002
+WM_COPYDATA = 0x004A
+WM_COPYGLOBALDATA = 0x0049
+WM_DROPFILES = 0x0233
+GWLP_WNDPROC = -4
+MSGFLT_ALLOW = 1
+
+
+class Win32DropManager:
+    """Đăng ký nhận sự kiện kéo thả tệp từ Windows Explorer cho widget Tkinter."""
+
+    def __init__(self):
+        self._hooks = {}
+        self._pending = queue.SimpleQueue()
+        self._enabled = sys.platform == "win32"
+        if not self._enabled:
+            return
+        self._user32 = ctypes.windll.user32
+        self._shell32 = ctypes.windll.shell32
+
+        lresult = ctypes.c_ssize_t
+        wparam = ctypes.c_size_t
+        lparam = ctypes.c_ssize_t
+        self._wndproc_type = ctypes.WINFUNCTYPE(lresult, wintypes.HWND, wintypes.UINT, wparam, lparam)
+
+        is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+        self._set_wndproc = self._user32.SetWindowLongPtrW if is_64bit else self._user32.SetWindowLongW
+        self._set_wndproc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        self._set_wndproc.restype = ctypes.c_void_p
+
+        self._call_wndproc = self._user32.CallWindowProcW
+        self._call_wndproc.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wparam, lparam]
+        self._call_wndproc.restype = lresult
+
+        self._drag_accept = self._shell32.DragAcceptFiles
+        self._drag_accept.argtypes = [wintypes.HWND, wintypes.BOOL]
+        self._drag_accept.restype = None
+
+        self._drag_query = self._shell32.DragQueryFileW
+        self._drag_query.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        self._drag_query.restype = wintypes.UINT
+
+        self._drag_finish = self._shell32.DragFinish
+        self._drag_finish.argtypes = [wintypes.HANDLE]
+        self._drag_finish.restype = None
+
+        self._allow_msg = getattr(self._user32, "ChangeWindowMessageFilterEx", None)
+        if self._allow_msg is not None:
+            self._allow_msg.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p]
+            self._allow_msg.restype = wintypes.BOOL
+
+    def _allow_drop_messages(self, hwnd):
+        if self._allow_msg is None:
+            return
+        for msg in (WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA):
+            self._allow_msg(hwnd, msg, MSGFLT_ALLOW, None)
+
+    def _read_dropped_paths(self, hdrop):
+        try:
+            count = self._drag_query(hdrop, 0xFFFFFFFF, None, 0)
+            paths = []
+            for idx in range(count):
+                length = self._drag_query(hdrop, idx, None, 0)
+                if length <= 0:
+                    continue
+                buf = ctypes.create_unicode_buffer(length + 1)
+                self._drag_query(hdrop, idx, buf, length + 1)
+                if buf.value:
+                    paths.append(buf.value)
+            return paths
+        finally:
+            self._drag_finish(hdrop)
+
+    def register(self, widget, on_drop, include_children=True):
+        """Gắn hỗ trợ kéo thả tệp cho widget (và các widget con nếu có)."""
+        if not self._enabled:
+            return
+        targets = [widget]
+        if include_children:
+            stack = list(widget.winfo_children())
+            while stack:
+                child = stack.pop()
+                targets.append(child)
+                stack.extend(child.winfo_children())
+
+        for target in targets:
+            try:
+                hwnd = int(target.winfo_id())
+            except tk.TclError:
+                continue
+            if not hwnd or hwnd in self._hooks:
+                continue
+            self._allow_drop_messages(hwnd)
+            self._drag_accept(hwnd, True)
+
+            def make_proc(bound_hwnd):
+                def wndproc(h, msg, wp, lp):
+                    hook = self._hooks.get(bound_hwnd)
+                    old_proc = hook[0] if hook else None
+                    if msg == WM_DROPFILES:
+                        paths = self._read_dropped_paths(wintypes.HANDLE(wp))
+                        # Không gọi widget.after() trực tiếp trong WNDPROC vì mainloop đang nhả GIL.
+                        self._pending.put((on_drop, paths))
+                        return 0
+                    if msg == WM_DESTROY:
+                        self._hooks.pop(bound_hwnd, None)
+                        if old_proc:
+                            self._set_wndproc(bound_hwnd, GWLP_WNDPROC, old_proc)
+                            return self._call_wndproc(old_proc, h, msg, wp, lp)
+                        return 0
+                    if old_proc:
+                        return self._call_wndproc(old_proc, h, msg, wp, lp)
+                    return 0
+
+                return self._wndproc_type(wndproc)
+
+            callback = make_proc(hwnd)
+            old_proc = self._set_wndproc(hwnd, GWLP_WNDPROC, ctypes.cast(callback, ctypes.c_void_p))
+            self._hooks[hwnd] = (old_proc, callback)
+
+    def drain(self):
+        """Xử lý các sự kiện kéo thả đang chờ trên luồng sự kiện Tkinter."""
+        while True:
+            try:
+                on_drop, paths = self._pending.get_nowait()
+            except queue.Empty:
+                break
+            on_drop(paths)
+
+    def unregister_all(self):
+        """Khôi phục WNDPROC gốc cho các cửa sổ đã gắn kéo thả."""
+        if not self._enabled:
+            return
+        for hwnd, (old_proc, _callback) in list(self._hooks.items()):
+            self._hooks.pop(hwnd, None)
+            if old_proc:
+                try:
+                    self._set_wndproc(hwnd, GWLP_WNDPROC, old_proc)
+                except OSError:
+                    pass
+
+
+class CsvDropZone(tk.Canvas):
+    """Vùng kéo thả tệp CSV trực tiếp (có hỗ trợ bấm để chọn khi cần)."""
+
+    def __init__(self, master, variable, empty_title, on_change=None, **kwargs):
+        super().__init__(
+            master,
+            height=78,
+            highlightthickness=0,
+            bd=0,
+            bg="#F8FAFC",
+            cursor="hand2",
+            **kwargs,
+        )
+        self.variable = variable
+        self.empty_title = empty_title
+        self.on_change = on_change
+        self.enabled = True
+        self.hovered = False
+        self._trace_id = self.variable.trace_add("write", lambda *_: self.redraw())
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Destroy>", self._on_destroy)
+
+    def _on_destroy(self, event):
+        if event.widget is self and self._trace_id:
+            try:
+                self.variable.trace_remove("write", self._trace_id)
+            except tk.TclError:
+                pass
+            self._trace_id = None
+
+    def _on_enter(self, _event):
+        self.hovered = True
+        self.redraw()
+
+    def _on_leave(self, _event):
+        self.hovered = False
+        self.redraw()
+
+    def _on_click(self, event):
+        if not self.enabled:
+            return
+        if "clear" in self.gettags("current"):
+            self.set_path("")
+            return
+        path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv")])
+        if path:
+            self.set_path(path)
+
+    def set_enabled(self, enabled):
+        self.enabled = bool(enabled)
+        self.configure(cursor="hand2" if self.enabled else "arrow")
+        self.redraw()
+
+    def set_path(self, path_text):
+        cleaned = str(path_text).strip() if path_text else ""
+        self.variable.set(cleaned)
+        if self.on_change:
+            self.on_change(cleaned)
+
+    @staticmethod
+    def _format_size(path):
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return ""
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{size / 1024:.1f} KB"
+        return f"{size / (1024 * 1024):.1f} MB"
+
+    @staticmethod
+    def _shorten_path(path, max_chars=48):
+        text = str(path.parent)
+        if len(text) <= max_chars:
+            return text
+        return "..." + text[-(max_chars - 3):]
+
+    def redraw(self):
+        self.delete("all")
+        w = max(self.winfo_width(), 240)
+        h = max(self.winfo_height(), 78)
+        raw = self.variable.get().strip()
+        has_file = bool(raw)
+
+        if not self.enabled:
+            fill = "#F1F5F9"
+            border = "#CBD5E1"
+            title_color = "#64748B"
+            sub_color = "#94A3B8"
+        elif has_file:
+            fill = "#ECFDF5" if self.hovered else "#F0FDF4"
+            border = "#16A34A"
+            title_color = "#166534"
+            sub_color = "#4B5563"
+        elif self.hovered:
+            fill = "#EFF6FF"
+            border = "#3B82F6"
+            title_color = "#1D4ED8"
+            sub_color = "#475569"
+        else:
+            fill = "#F8FAFC"
+            border = "#94A3B8"
+            title_color = "#0F172A"
+            sub_color = "#64748B"
+
+        dash = () if has_file else (5, 4)
+        self.create_rectangle(
+            2, 2, w - 3, h - 3,
+            fill=fill,
+            outline=border,
+            width=1.5 if (has_file or self.hovered) else 1.2,
+            dash=dash,
+        )
+
+        if has_file:
+            path = Path(raw)
+            size_label = self._format_size(path)
+            headline = f"{path.name}  ({size_label})" if size_label else path.name
+            if len(headline) > 44:
+                headline = headline[:41] + "..."
+            subline = f"{self._shorten_path(path, 34)}  ·  Thả tệp khác để thay"
+            self.create_text(
+                14, h * 0.36,
+                text=headline,
+                anchor="w",
+                fill=title_color,
+                font=("Segoe UI", 10, "bold"),
+            )
+            self.create_text(
+                14, h * 0.68,
+                text=subline,
+                anchor="w",
+                fill=sub_color,
+                font=("Segoe UI", 9),
+            )
+            if self.enabled:
+                self.create_text(
+                    w - 14, h * 0.36,
+                    text="Bỏ chọn",
+                    anchor="e",
+                    fill="#B91C1C",
+                    font=("Segoe UI", 9, "underline"),
+                    tags=("clear",),
+                )
+        else:
+            self.create_text(
+                w / 2, h * 0.38,
+                text=self.empty_title,
+                anchor="center",
+                fill=title_color,
+                font=("Segoe UI", 10, "bold"),
+            )
+            self.create_text(
+                w / 2, h * 0.68,
+                text="Kéo tệp .csv từ Explorer thả vào đây (hoặc bấm để chọn)",
+                anchor="center",
+                fill=sub_color,
+                font=("Segoe UI", 9),
+            )
 
 
 def submit_job(root, kind, source, as_of, release=None):
@@ -76,12 +386,23 @@ def percent(value):
     return "–" if value is None else f"{float(value):.1%}"
 
 
+def extract_iso_date(path):
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", path.stem)
+    if not match:
+        return None
+    try:
+        date.fromisoformat(match.group(1))
+        return match.group(1)
+    except ValueError:
+        return None
+
+
 class DemoApp:
     def __init__(self, window, initial_root):
         self.window = window
         window.title("Telco Churn · Giám sát mô hình")
-        window.geometry("960x710")
-        window.minsize(760, 575)
+        window.geometry("960x740")
+        window.minsize(760, 610)
         self.executor = ThreadPoolExecutor(max_workers=2)
         self.poll_future = None
         self.poll_key = None
@@ -90,6 +411,7 @@ class DemoApp:
         self.last_result = None
         self.archive = None
         self.runs = {}
+        self.is_busy = False
 
         self.drive_path = tk.StringVar(value=initial_root)
         self.connection = tk.StringVar(value="Chọn thư mục My Drive/Mlops để kết nối.")
@@ -128,26 +450,38 @@ class DemoApp:
         score = ttk.LabelFrame(forms, text="1. Chấm lô mới", padding=10)
         score.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         score.columnconfigure(1, weight=1)
-        self.file_field(score, 0, "Khách hàng", self.score_file)
+        self.score_drop = CsvDropZone(
+            score,
+            self.score_file,
+            "Thả tệp CSV khách hàng vào đây",
+            on_change=self._on_score_file_change,
+        )
+        self.score_drop.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         ttk.Label(score, text="Ngày chốt").grid(row=1, column=0, sticky="w", pady=5)
         ttk.Entry(score, textvariable=self.period).grid(row=1, column=1, sticky="ew", padx=8)
         ttk.Label(score, text="YYYY-MM-DD").grid(row=1, column=2, sticky="w")
         self.score_button = ttk.Button(
             score, text="Dự đoán & kiểm tra drift", command=lambda: self.submit("score")
         )
-        self.score_button.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5, 0))
+        self.score_button.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         evaluate = ttk.LabelFrame(forms, text="2. Đối chiếu kết quả thực tế", padding=10)
         evaluate.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         evaluate.columnconfigure(1, weight=1)
-        self.file_field(evaluate, 0, "Nhãn churn", self.labels_file)
+        self.labels_drop = CsvDropZone(
+            evaluate,
+            self.labels_file,
+            "Thả tệp CSV nhãn churn vào đây",
+            on_change=self._on_labels_file_change,
+        )
+        self.labels_drop.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         ttk.Label(evaluate, text="Lô đã chấm").grid(row=1, column=0, sticky="w", pady=5)
         self.runs_box = ttk.Combobox(evaluate, textvariable=self.selected_run, state="readonly")
         self.runs_box.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(8, 0))
         self.eval_button = ttk.Button(
             evaluate, text="Đối chiếu nhãn", command=lambda: self.submit("evaluate")
         )
-        self.eval_button.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5, 0))
+        self.eval_button.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         ttk.Label(panel, textvariable=self.progress, wraplength=850).grid(
             row=3, column=0, sticky="w", pady=(0, 4)
@@ -174,7 +508,13 @@ class DemoApp:
         )
         self.download.grid(row=6, column=0, sticky="e", pady=(10, 0))
 
+        window.update_idletasks()
+        self.drop_manager = Win32DropManager()
+        self.drop_manager.register(score, lambda paths: self.handle_drop("score", paths))
+        self.drop_manager.register(evaluate, lambda paths: self.handle_drop("evaluate", paths))
+
         window.protocol("WM_DELETE_WINDOW", self.close)
+        self._drain_drops()
         self.poll()
 
     def table(self, title, columns, widths):
@@ -192,16 +532,41 @@ class DemoApp:
         scroll.grid(row=0, column=1, sticky="ns")
         return rows
 
-    def file_field(self, frame, row, label, value):
-        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=value).grid(row=row, column=1, sticky="ew", padx=8)
+    def _on_score_file_change(self, path_text):
+        if not path_text:
+            return
+        detected = extract_iso_date(Path(path_text))
+        if detected:
+            self.period.set(detected)
 
-        def pick():
-            path = filedialog.askopenfilename(filetypes=[("CSV", "*.csv")])
-            if path:
-                value.set(path)
+    def _on_labels_file_change(self, path_text):
+        if not path_text:
+            return
+        detected = extract_iso_date(Path(path_text))
+        if detected:
+            for label, run in self.runs.items():
+                if run.get("as_of") == detected:
+                    self.selected_run.set(label)
+                    break
 
-        ttk.Button(frame, text="Chọn CSV", command=pick).grid(row=row, column=2)
+    def handle_drop(self, kind, paths):
+        if self.is_busy:
+            return
+        if not paths:
+            return
+        if len(paths) != 1:
+            messagebox.showerror("Thả tệp CSV", "Vui lòng thả đúng 1 tệp CSV mỗi lần.")
+            return
+        candidate = Path(paths[0])
+        if candidate.suffix.lower() != ".csv" or not candidate.is_file():
+            messagebox.showerror("Thả tệp CSV", "Vui lòng thả tệp định dạng .csv hợp lệ.")
+            return
+        target = self.score_drop if kind == "score" else self.labels_drop
+        target.set_path(str(candidate))
+
+    def _drain_drops(self):
+        self.drop_manager.drain()
+        self.window.after(50, self._drain_drops)
 
     def pick_root(self):
         path = filedialog.askdirectory(title="Chọn thư mục Mlops bên trong Google Drive")
@@ -255,7 +620,15 @@ class DemoApp:
             self.runs = runs
             self.runs_box.configure(values=list(runs))
             if self.selected_run.get() not in runs:
-                self.selected_run.set(next(iter(runs), ""))
+                matched = ""
+                labels_text = self.labels_file.get().strip()
+                if labels_text:
+                    detected = extract_iso_date(Path(labels_text))
+                    if detected:
+                        matched = next(
+                            (label for label, run in runs.items() if run.get("as_of") == detected), ""
+                        )
+                self.selected_run.set(matched or next(iter(runs), ""))
 
         if not status:
             return
@@ -275,9 +648,12 @@ class DemoApp:
             self.progress.set(f"{status['message']} Đang đồng bộ tệp ZIP.")
 
     def set_busy(self, active):
+        self.is_busy = bool(active)
         state = "disabled" if active else "normal"
         for control in (self.score_button, self.eval_button, self.drive_entry, self.drive_button):
             control.configure(state=state)
+        self.score_drop.set_enabled(not active)
+        self.labels_drop.set_enabled(not active)
 
     def clear_result(self):
         self.overview.set("")
@@ -308,9 +684,11 @@ class DemoApp:
                     raise ValueError("Hãy chọn một lô đã chấm.")
                 as_of, release = run["as_of"], run["release"]
                 source_text = self.labels_file.get().strip()
+            if not source_text:
+                raise ValueError("Hãy thả hoặc chọn tệp CSV hợp lệ.")
             source = Path(source_text)
             if source.suffix.lower() != ".csv" or not source.is_file():
-                raise ValueError("Hãy chọn tệp CSV hợp lệ.")
+                raise ValueError("Hãy thả hoặc chọn tệp CSV hợp lệ.")
         except (OSError, ValueError) as error:
             messagebox.showerror("Kiểm tra dữ liệu", str(error))
             return
@@ -366,12 +744,13 @@ class DemoApp:
         if destination:
             try:
                 shutil.copyfile(self.archive, destination)
-            except OSError as error:
+            except OSError as error: 
                 messagebox.showerror("Tải kết quả", str(error))
             else:
                 self.progress.set(f"Đã lưu kết quả vào {destination}")
 
     def close(self):
+        self.drop_manager.unregister_all()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.window.destroy()
 
