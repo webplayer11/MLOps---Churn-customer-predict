@@ -1,0 +1,13 @@
+**
+!deploy/Dockerfile
+!pyproject.toml
+!uv.lock
+!src/api.py
+!src/artifact_storage.py
+!src/deployment_seed.py
+!src/job_store.py
+!src/local_worker.py
+!src/mlops_monitor.py
+!src/mlops_pipelines.py
+!src/mlops_registry.py
+!src/model_switch.py

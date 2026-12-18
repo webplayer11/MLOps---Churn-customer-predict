@@ -1,0 +1,124 @@
+name: telco-churn
+
+x-telco-service: &telco-service
+  image: ${TELCO_IMAGE:-telco-churn:local}
+  init: true
+
+x-registry-environment: &registry-environment
+  TELCO_ROOT: /var/lib/telco
+  TELCO_MLFLOW_MODEL: ${TELCO_MLFLOW_MODEL:-telco-churn}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+
+services:
+  api:
+    <<: *telco-service
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        TELCO_GIT_REVISION: ${TELCO_GIT_REVISION:-unknown}
+    restart: unless-stopped
+    environment:
+      TELCO_ROOT: /var/lib/telco
+      TELCO_API_TOKEN: ${TELCO_API_TOKEN:-}
+      TELCO_MAX_UPLOAD_BYTES: ${TELCO_MAX_UPLOAD_BYTES:-67108864}
+    volumes:
+      - state:/var/lib/telco
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 5
+      start_period: 15s
+
+  worker:
+    <<: *telco-service
+    restart: unless-stopped
+    command: ["python", "local_worker.py", "--mlops"]
+    stop_grace_period: 2m
+    environment:
+      <<: *registry-environment
+      ZENML_CONFIG_PATH: /var/lib/telco/zenml
+      TELCO_INIT_MIN_TEST_AP: ${TELCO_INIT_MIN_TEST_AP:-0.5}
+      TELCO_INIT_MIN_TEST_RECALL: ${TELCO_INIT_MIN_TEST_RECALL:-0.5}
+    volumes:
+      - state:/var/lib/telco
+    networks: [backend]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+
+  mlflow:
+    <<: *telco-service
+    image: ${TELCO_TRACKING_IMAGE:-${TELCO_IMAGE:-telco-churn:local}}
+    restart: unless-stopped
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "1"
+      - --allowed-hosts
+      - localhost:5000,127.0.0.1:5000,mlflow:5000
+      - --backend-store-uri
+      - sqlite:////var/lib/mlflow/tracking.db
+      - --serve-artifacts
+      - --artifacts-destination
+      - ${MLFLOW_ARTIFACTS_DESTINATION:-/var/lib/mlflow/artifacts}
+    volumes:
+      - tracking:/var/lib/mlflow
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 15s
+
+  nginx:
+    image: nginx:1.30.4-alpine@sha256:dc5069ad14f19660b141b21236140b91656bf89bbc3e2417c70ae650cd66104c
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${TELCO_HTTP_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ./nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [edge]
+    depends_on:
+      api:
+        condition: service_started
+
+  bootstrap:
+    <<: *telco-service
+    profiles: [bootstrap]
+    command: ["python", "deployment_seed.py", "--source", "/bootstrap", "--release", "${TELCO_INITIAL_RELEASE:-lightgbm16-v1}"]
+    environment: *registry-environment
+    volumes:
+      - state:/var/lib/telco
+      - type: bind
+        source: ${TELCO_BOOTSTRAP_DIR:-../bootstrap}
+        target: /bootstrap
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [backend]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+
+networks:
+  edge:
+  backend:
+    internal: true
+
+volumes:
+  state:
+  tracking:

@@ -1,7 +1,6 @@
-"""Ứng dụng Windows gửi lô Telco tới notebook Colab qua Google Drive."""
+"""Ứng dụng Windows cho luồng Telco Churn trên máy local hoặc VPS."""
 
 import ctypes
-import hashlib
 import json
 import os
 import queue
@@ -13,8 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from datetime import date, datetime, timezone
 from pathlib import Path
+from threading import Event
 from tkinter import filedialog, messagebox, ttk
-from uuid import uuid4
+
+from job_store import INITIAL_MODEL_REQUIRED, submit_local_job as submit_job
+from remote_client import VpsClient
+
+
+DEFAULT_ROOT = Path(__file__).resolve().parent.parent.parent / "Mlops"
 
 
 WM_DESTROY = 0x0002
@@ -324,34 +329,6 @@ class CsvDropZone(tk.Canvas):
             )
 
 
-def submit_job(root, kind, source, as_of, release=None):
-    job_id = uuid4().hex
-    job = root / "demo_jobs" / job_id
-    job.mkdir(parents=True)
-    digest = hashlib.sha256()
-    size = 0
-    with source.open("rb") as uploaded, (job / "input.csv").open("wb") as output:
-        for chunk in iter(lambda: uploaded.read(1024 * 1024), b""):
-            output.write(chunk)
-            digest.update(chunk)
-            size += len(chunk)
-    if not size:
-        raise ValueError("Tệp CSV trống.")
-
-    request = {
-        "version": 1,
-        "kind": kind,
-        "as_of": as_of,
-        "release": release,
-        "size": size,
-        "sha256": digest.hexdigest(),
-    }
-    marker = job / "request.tmp"
-    marker.write_text(json.dumps(request), encoding="utf-8")
-    marker.replace(job / "request.json")
-    return job_id
-
-
 def read_json(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -382,6 +359,12 @@ def recent_signal(health):
         return False
 
 
+def run_local_worker(root, stop):
+    from local_worker import serve_local_demo
+
+    serve_local_demo(root, stop)
+
+
 def percent(value):
     return "–" if value is None else f"{float(value):.1%}"
 
@@ -398,23 +381,30 @@ def extract_iso_date(path):
 
 
 class DemoApp:
-    def __init__(self, window, initial_root):
+    def __init__(self, window, initial_root, remote=None):
         self.window = window
+        self.remote = remote
         window.title("Telco Churn · Giám sát mô hình")
         window.geometry("960x740")
         window.minsize(760, 610)
         self.executor = ThreadPoolExecutor(max_workers=2)
+        self.worker_executor = ThreadPoolExecutor(max_workers=1)
+        self.worker_stop = Event()
+        self.worker_future = None
         self.poll_future = None
         self.poll_key = None
         self.submit_future = None
+        self.download_future = None
         self.active_job = None
         self.last_result = None
         self.archive = None
         self.runs = {}
         self.is_busy = False
+        self.model_ready = False
+        self.needs_initial_model = False
 
-        self.drive_path = tk.StringVar(value=initial_root)
-        self.connection = tk.StringVar(value="Chọn thư mục My Drive/Mlops để kết nối.")
+        self.root_path = tk.StringVar(value=remote.url if remote else initial_root)
+        self.connection = tk.StringVar(value="Đang kết nối API VPS." if remote else "Đang khởi động bộ xử lý trên máy.")
         self.score_file = tk.StringVar()
         self.period = tk.StringVar(value=date.today().isoformat())
         self.selected_run = tk.StringVar()
@@ -435,11 +425,11 @@ class DemoApp:
         connect = ttk.Frame(panel)
         connect.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         connect.columnconfigure(1, weight=1)
-        ttk.Label(connect, text="Thư mục Drive").grid(row=0, column=0, padx=(0, 8))
-        self.drive_entry = ttk.Entry(connect, textvariable=self.drive_path)
-        self.drive_entry.grid(row=0, column=1, sticky="ew")
-        self.drive_button = ttk.Button(connect, text="Chọn thư mục", command=self.pick_root)
-        self.drive_button.grid(row=0, column=2, padx=(8, 0))
+        ttk.Label(connect, text="Máy chủ VPS" if remote else "Thư mục dữ liệu").grid(row=0, column=0, padx=(0, 8))
+        ttk.Entry(connect, textvariable=self.root_path, state="readonly").grid(row=0, column=1, sticky="ew")
+        self.root_button = ttk.Button(connect, text="Chọn thư mục", command=self.pick_root)
+        if not remote:
+            self.root_button.grid(row=0, column=2, padx=(8, 0))
         ttk.Label(connect, textvariable=self.connection, wraplength=830).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(7, 0)
         )
@@ -448,6 +438,7 @@ class DemoApp:
         forms.grid(row=2, column=0, sticky="ew", pady=(4, 10))
         forms.columnconfigure((0, 1), weight=1, uniform="jobs")
         score = ttk.LabelFrame(forms, text="1. Chấm lô mới", padding=10)
+        self.score_panel = score
         score.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         score.columnconfigure(1, weight=1)
         self.score_drop = CsvDropZone(
@@ -457,11 +448,14 @@ class DemoApp:
             on_change=self._on_score_file_change,
         )
         self.score_drop.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        ttk.Label(score, text="Ngày chốt").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Entry(score, textvariable=self.period).grid(row=1, column=1, sticky="ew", padx=8)
-        ttk.Label(score, text="YYYY-MM-DD").grid(row=1, column=2, sticky="w")
+        self.period_controls = (ttk.Label(score, text="Ngày chốt"), ttk.Entry(score, textvariable=self.period),
+                                ttk.Label(score, text="YYYY-MM-DD"))
+        self.period_controls[0].grid(row=1, column=0, sticky="w", pady=5)
+        self.period_controls[1].grid(row=1, column=1, sticky="ew", padx=8)
+        self.period_controls[2].grid(row=1, column=2, sticky="w")
         self.score_button = ttk.Button(
-            score, text="Dự đoán & kiểm tra drift", command=lambda: self.submit("score")
+            score, text="Dự đoán & kiểm tra drift",
+            command=lambda: self.submit("init_train" if self.needs_initial_model else "score"),
         )
         self.score_button.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
@@ -514,6 +508,9 @@ class DemoApp:
         self.drop_manager.register(evaluate, lambda paths: self.handle_drop("evaluate", paths))
 
         window.protocol("WM_DELETE_WINDOW", self.close)
+        if not remote:
+            self.start_worker()
+        self.set_busy(False)
         self._drain_drops()
         self.poll()
 
@@ -533,7 +530,7 @@ class DemoApp:
         return rows
 
     def _on_score_file_change(self, path_text):
-        if not path_text:
+        if not path_text or self.needs_initial_model:
             return
         detected = extract_iso_date(Path(path_text))
         if detected:
@@ -544,10 +541,11 @@ class DemoApp:
             return
         detected = extract_iso_date(Path(path_text))
         if detected:
-            for label, run in self.runs.items():
-                if run.get("as_of") == detected:
-                    self.selected_run.set(label)
-                    break
+            matches = [label for label, run in self.runs.items() if run.get("as_of") == detected]
+            if self.remote and len(matches) != 1:
+                self.selected_run.set("")
+            elif matches:
+                self.selected_run.set(matches[0])
 
     def handle_drop(self, kind, paths):
         if self.is_busy:
@@ -562,27 +560,41 @@ class DemoApp:
             messagebox.showerror("Thả tệp CSV", "Vui lòng thả tệp định dạng .csv hợp lệ.")
             return
         target = self.score_drop if kind == "score" else self.labels_drop
-        target.set_path(str(candidate))
+        if target.enabled:
+            target.set_path(str(candidate))
 
     def _drain_drops(self):
         self.drop_manager.drain()
         self.window.after(50, self._drain_drops)
 
     def pick_root(self):
-        path = filedialog.askdirectory(title="Chọn thư mục Mlops bên trong Google Drive")
+        path = filedialog.askdirectory(title="Chọn thư mục dữ liệu Mlops trên máy")
         if path:
-            self.drive_path.set(path)
+            self.root_path.set(str(Path(path).resolve()))
             self.active_job = None
             self.last_result = None
             self.clear_result()
+            self.start_worker()
+
+    def start_worker(self):
+        root = Path(self.root_path.get())
+        self.worker_stop.set()
+        self.worker_stop = Event()
+        self.update_model_controls(False, False)
+        if not root.is_dir():
+            self.worker_future = None
+            self.connection.set("Chọn thư mục dữ liệu Mlops có sẵn trên máy.")
+            return
+        self.connection.set("Đang khởi động bộ xử lý trên máy.")
+        self.worker_future = self.worker_executor.submit(run_local_worker, root, self.worker_stop)
 
     def poll(self):
-        root_text = self.drive_path.get().strip()
+        root_text = self.root_path.get()
         key = (root_text, self.active_job)
         if self.submit_future is not None and self.submit_future.done():
             try:
                 self.active_job = self.submit_future.result()
-                self.progress.set("Đã gửi lô. Đang chờ Drive đồng bộ và Colab nhận.")
+                self.progress.set("Đã lưu lô. Đang chờ bộ xử lý nhận.")
             except (OSError, ValueError) as error:
                 self.progress.set(f"Gửi lô thất bại. {error}")
                 self.set_busy(False)
@@ -590,30 +602,59 @@ class DemoApp:
             key = (root_text, self.active_job)
         if self.poll_future is not None and self.poll_future.done():
             if key == self.poll_key:
-                self.refresh(*self.poll_future.result())
+                try:
+                    self.refresh(*self.poll_future.result())
+                except (OSError, ValueError) as error:
+                    self.connection.set(f"Kết nối VPS gặp lỗi. {error}")
+                    self.update_model_controls(False, False)
             self.poll_future = None
         if root_text and self.poll_future is None:
             self.poll_key = key
-            self.poll_future = self.executor.submit(read_snapshot, Path(root_text), self.active_job)
+            if self.remote:
+                self.poll_future = self.executor.submit(self.remote.snapshot, self.active_job)
+            else:
+                self.poll_future = self.executor.submit(read_snapshot, Path(root_text), self.active_job)
+        if self.download_future is not None and self.download_future.done():
+            try:
+                destination = self.download_future.result()
+                self.progress.set(f"Đã lưu kết quả vào {destination}")
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Tải kết quả", str(error))
+            self.download_future = None
+            self.download.configure(state="normal" if self.archive else "disabled")
         self.window.after(700, self.poll)
 
     def refresh(self, health, status, archive):
-        if recent_signal(health):
+        online = health.get("worker_online") if self.remote else recent_signal(health)
+        ready = bool(health.get("ready" if self.remote else "model_ok") and online)
+        needs_initial_model = bool(online and health.get("needs_initial_model"))
+        self.update_model_controls(ready, needs_initial_model)
+        if self.remote:
+            model = health.get("model_version") or health.get("release")
+            self.connection.set(f"Đã kết nối VPS · Model {model}" if health.get("ready") else "Đã kết nối API · Đang chờ worker VPS.")
+        elif self.worker_future is None:
+            self.connection.set("Chọn thư mục dữ liệu Mlops có sẵn trên máy.")
+        elif self.worker_future.done():
+            error = self.worker_future.exception()
+            self.connection.set(f"Bộ xử lý đã dừng. {error or 'Chọn lại thư mục dữ liệu để khởi động.'}")
+            if self.is_busy and self.submit_future is None and status.get("state") not in {"done", "error"}:
+                self.progress.set("Yêu cầu đã lưu và sẽ được tiếp tục khi mở lại bộ xử lý.")
+                self.set_busy(False)
+                return
+        elif recent_signal(health):
             release = health.get("release", "–")
             if health.get("model_ok"):
                 self.connection.set(
-                    f"Colab đang chạy  ·  Model {release}  ·  Ưu tiên retrain: {health['train_device']}"
+                    f"Đang chạy trên máy  ·  Model {release}  ·  {health['train_device']}"
                 )
             else:
-                self.connection.set(f"Colab đang chạy  ·  {health.get('model_message', 'Chưa nạp được model')}")
+                self.connection.set(f"Đang chạy trên máy  ·  {health.get('model_message', 'Chưa nạp được model')}")
         elif status.get("state") == "running":
-            self.connection.set("Colab đã nhận lô. Đang chờ cập nhật từ phiên xử lý.")
-        elif health.get("online"):
-            self.connection.set(
-                "Đã thấy tín hiệu Colab nhưng đồng bộ Drive đang trễ. Đang chờ bản cập nhật mới."
-            )
+            self.connection.set("Bộ xử lý đã nhận lô và đang làm việc.")
         else:
-            self.connection.set("Đang chờ tín hiệu Colab. Kiểm tra ô nhận yêu cầu và đồng bộ Drive.")
+            self.connection.set("Đang chờ bộ xử lý trên máy.")
+        if needs_initial_model:
+            self.connection.set(INITIAL_MODEL_REQUIRED)
 
         runs = {run["label"]: run for run in health.get("runs", [])}
         if runs != self.runs:
@@ -625,15 +666,16 @@ class DemoApp:
                 if labels_text:
                     detected = extract_iso_date(Path(labels_text))
                     if detected:
-                        matched = next(
-                            (label for label, run in runs.items() if run.get("as_of") == detected), ""
-                        )
-                self.selected_run.set(matched or next(iter(runs), ""))
+                        matches = [label for label, run in runs.items() if run.get("as_of") == detected]
+                        if matches and (not self.remote or len(matches) == 1):
+                            matched = matches[0]
+                fallback = "" if self.remote and labels_text else next(iter(runs), "")
+                self.selected_run.set(matched or fallback)
 
         if not status:
             return
         if status.get("state") not in {"done", "error"}:
-            self.progress.set(status.get("message", "Colab đang xử lý..."))
+            self.progress.set(status.get("message", "Đang xử lý..."))
             return
         self.progress.set(status["message"])
         self.set_busy(False)
@@ -643,17 +685,40 @@ class DemoApp:
             self.show_result(status["summary"])
             self.last_result = self.active_job
         self.archive = archive
-        self.download.configure(state="normal" if archive else "disabled")
+        self.download.configure(state="normal" if archive and self.download_future is None else "disabled")
         if archive is None:
-            self.progress.set(f"{status['message']} Đang đồng bộ tệp ZIP.")
+            self.progress.set(f"{status['message']} Đang kiểm tra tệp ZIP.")
+
+    def update_model_controls(self, ready, needs_initial_model):
+        changed = (self.model_ready, self.needs_initial_model) != (ready, needs_initial_model)
+        previous_init = self.needs_initial_model
+        self.model_ready, self.needs_initial_model = ready, needs_initial_model
+        if not changed:
+            return
+        if previous_init != needs_initial_model:
+            self.score_panel.configure(text="1. Khởi tạo mô hình gốc" if needs_initial_model else "1. Chấm lô mới")
+            self.score_button.configure(text="Khởi tạo mô hình gốc" if needs_initial_model else "Dự đoán & kiểm tra drift")
+            self.score_drop.empty_title = ("Thả CSV lịch sử có nhãn Churn" if needs_initial_model
+                                           else "Thả tệp CSV khách hàng vào đây")
+            for control in self.period_controls:
+                if needs_initial_model:
+                    control.grid_remove()
+                else:
+                    control.grid()
+            if ready and self.active_job:
+                self.score_drop.set_path("")
+        self.set_busy(self.is_busy)
 
     def set_busy(self, active):
         self.is_busy = bool(active)
-        state = "disabled" if active else "normal"
-        for control in (self.score_button, self.eval_button, self.drive_entry, self.drive_button):
-            control.configure(state=state)
-        self.score_drop.set_enabled(not active)
-        self.labels_drop.set_enabled(not active)
+        can_submit = not active and (self.model_ready or self.needs_initial_model)
+        can_evaluate = not active and self.model_ready
+        self.score_button.configure(state="normal" if can_submit else "disabled")
+        self.eval_button.configure(state="normal" if can_evaluate else "disabled")
+        self.root_button.configure(state="disabled" if active else "normal")
+        self.runs_box.configure(state="readonly" if can_evaluate else "disabled")
+        self.score_drop.set_enabled(can_submit)
+        self.labels_drop.set_enabled(can_evaluate)
 
     def clear_result(self):
         self.overview.set("")
@@ -665,11 +730,19 @@ class DemoApp:
 
     def submit(self, kind):
         try:
-            root_text = self.drive_path.get().strip()
-            if not root_text or not Path(root_text).is_dir():
-                raise ValueError("Hãy chọn thư mục Mlops trong Google Drive for desktop.")
+            root_text = self.root_path.get()
+            if not self.remote and (not root_text or not Path(root_text).is_dir()):
+                raise ValueError("Hãy chọn thư mục dữ liệu Mlops có sẵn trên máy.")
+            if not self.remote and (self.worker_future is None or self.worker_future.done()):
+                raise ValueError("Chọn lại thư mục dữ liệu để khởi động bộ xử lý trước khi gửi lô.")
             release = None
-            if kind == "score":
+            score_run_id = None
+            if kind == "init_train":
+                source_text = self.score_file.get().strip()
+                as_of = date.today().isoformat()
+            elif not self.model_ready:
+                raise ValueError(INITIAL_MODEL_REQUIRED if self.needs_initial_model else "Chờ worker và mô hình sẵn sàng.")
+            elif kind == "score":
                 source_text = self.score_file.get().strip()
                 as_of = self.period.get().strip()
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of):
@@ -683,6 +756,7 @@ class DemoApp:
                 if not run:
                     raise ValueError("Hãy chọn một lô đã chấm.")
                 as_of, release = run["as_of"], run["release"]
+                score_run_id = run.get("score_run_id")
                 source_text = self.labels_file.get().strip()
             if not source_text:
                 raise ValueError("Hãy thả hoặc chọn tệp CSV hợp lệ.")
@@ -696,8 +770,15 @@ class DemoApp:
         self.last_result = None
         self.clear_result()
         self.set_busy(True)
-        self.progress.set("Đang gửi tệp CSV lên thư mục dùng chung...")
-        self.submit_future = self.executor.submit(submit_job, Path(root_text), kind, source, as_of, release)
+        if self.remote:
+            self.progress.set("Đang gửi CSV đến VPS...")
+            self.submit_future = self.executor.submit(self.submit_remote, kind, source, as_of, score_run_id)
+        else:
+            self.progress.set("Đang gửi tệp CSV lên thư mục dùng chung...")
+            self.submit_future = self.executor.submit(submit_job, Path(root_text), kind, source, as_of, release)
+
+    def submit_remote(self, kind, source, as_of, score_run_id):
+        return self.remote.submit(kind, source, as_of, score_run_id)["job_id"]
 
     def show_result(self, summary):
         if summary["kind"] == "score":
@@ -716,6 +797,13 @@ class DemoApp:
                     row["field"], f"{row['PSI']:.4f}", row["unseen"], "Có" if row["alert"] else "–",
                 ))
             self.tabs.select(0)
+        elif summary["kind"] == "init_train":
+            self.overview.set(f"Đã khởi tạo {summary['release']} · Phiên bản {summary['model_version']}")
+            rows = [f"Ngưỡng dự đoán {summary['threshold']:.4f}"]
+            for split, metrics in summary["baseline"].items():
+                rows.append(f"{split} · {metrics['n']:,} khách · AP {metrics['AP']:.4f} · Recall {percent(metrics['recall'])}")
+            self.details.set("\n".join(rows))
+            self.tabs.select(self.evaluation_tab)
         else:
             data = summary["metrics"]
             ap = "–" if data.get("AP") is None else f"{data['AP']:.4f}"
@@ -742,6 +830,10 @@ class DemoApp:
             defaultextension=".zip", initialfile="telco_ket_qua.zip", filetypes=[("ZIP", "*.zip")]
         )
         if destination:
+            if self.remote:
+                self.download.configure(state="disabled")
+                self.download_future = self.executor.submit(self.download_remote, self.archive, destination)
+                return
             try:
                 shutil.copyfile(self.archive, destination)
             except OSError as error: 
@@ -749,14 +841,26 @@ class DemoApp:
             else:
                 self.progress.set(f"Đã lưu kết quả vào {destination}")
 
+    def download_remote(self, job_id, destination):
+        self.remote.download(job_id, destination)
+        return destination
+
     def close(self):
         self.drop_manager.unregister_all()
+        self.worker_stop.set()
+        self.worker_executor.shutdown(wait=False, cancel_futures=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.window.destroy()
 
 
 if __name__ == "__main__":
-    root = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("TELCO_DRIVE_ROOT", "")
+    root = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("TELCO_ROOT") or DEFAULT_ROOT
     window = tk.Tk()
-    DemoApp(window, root)
-    window.mainloop()
+    try:
+        remote = VpsClient.from_env()
+    except ValueError as error:
+        messagebox.showerror("Cấu hình VPS", str(error))
+        window.destroy()
+    else:
+        DemoApp(window, str(Path(root).resolve()), remote)
+        window.mainloop()

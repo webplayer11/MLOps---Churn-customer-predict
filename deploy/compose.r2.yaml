@@ -1,0 +1,45 @@
+services:
+  worker:
+    environment:
+      R2_BUCKET: ${R2_BUCKET:?set R2_BUCKET}
+      R2_ENDPOINT: ${R2_ENDPOINT:?set R2_ENDPOINT}
+      R2_PREFIX: ${R2_PREFIX:-telco-churn}
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/r2_credentials
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: "true"
+    secrets: [r2_credentials]
+    networks: [backend, storage-egress]
+
+  mlflow:
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "1"
+      - --allowed-hosts
+      - localhost:5000,127.0.0.1:5000,mlflow:5000
+      - --backend-store-uri
+      - sqlite:////var/lib/mlflow/tracking.db
+      - --serve-artifacts
+      - --artifacts-destination
+      - s3://${R2_BUCKET:?set R2_BUCKET}/${R2_PREFIX:-telco-churn}/mlflow
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: ${R2_ENDPOINT:?set R2_ENDPOINT}
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/r2_credentials
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      AWS_EC2_METADATA_DISABLED: "true"
+    secrets: [r2_credentials]
+    networks: [backend, storage-egress]
+
+networks:
+  storage-egress:
+
+secrets:
+  r2_credentials:
+    file: ${R2_CREDENTIALS_FILE:-../.secrets/r2-credentials}

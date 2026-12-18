@@ -12,6 +12,16 @@ env/
 # Local runtime hooks
 .github/modernize/
 
+# Compose settings and deployment seed data
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+/bootstrap/
+/.secrets/
+/app_test_batches/
+/telco_ket_qua/
+
 # OS / Editor
 .DS_Store
 Thumbs.db
